@@ -596,10 +596,15 @@ run_claude() {
 }
 
 run_codex() {
-  local lane=$1 skill=$2 model=$3 effort=$4 out=$5
-  # Keep the configured model and pin this lane's reasoning effort explicitly.
-  local -a cmd=(codex exec "\$$skill" --json
+  local lane=$1 skill=$2 model=$3 effort=$4 out=$5 destination prompt
+  # Core inheritance drops the exported path. Assign it to tool shells and to the parent
+  # in case a shell allowlist filters it out. Keep the skill's argument list empty.
+  destination=$(jq -n --arg path "$PWD/$AUDIT_REPORT_PATH" '$path') || return 1
+  prompt="Use $destination as the assigned synthesis report path.
+\$$skill"
+  local -a cmd=(codex exec "$prompt" --json
                  --dangerously-bypass-approvals-and-sandbox
+                 -c "shell_environment_policy.set.AUDIT_REPORT_PATH=$destination"
                  -c model_reasoning_effort="$effort")
   [ "$RUN_TIMEOUT" -gt 0 ] && cmd=(timeout "$RUN_TIMEOUT" "${cmd[@]}")
   "${cmd[@]}" < /dev/null > "$out" 2>&1
@@ -664,6 +669,15 @@ run_one() (
     write_manifest "$outcome"
     finalized=1
     log "$(counter) $outcome $lane/$skill ($reason)"
+    if [ -n "$attempt_out" ] && [ ! -e "$AUDIT_REPORT_PATH" ]; then
+      log "  missing report: $AUDIT_REPORT_PATH"
+      # A recent file in another lane is only a candidate, never evidence of attribution.
+      local stray
+      while IFS= read -r stray; do
+        log "  unverified candidate report: $stray (ownership and coverage not checked)"
+      done < <(find "$OUT_ROOT" -mindepth 2 -maxdepth 2 -type f -name "$skill.md" \
+        -newermt "$started" 2>/dev/null)
+    fi
   }
 
   # shellcheck disable=SC2329  # Invoked by the EXIT trap.
@@ -740,13 +754,6 @@ run_one() (
     failures=$((failures + 1))
     if [ "$failures" -ge "$retry_max" ]; then
       finish_run failed "CLI exited rc=$rc without writing a report or starting work"
-      # A recent file in another lane is only a candidate, never evidence of attribution.
-      local stray
-      while IFS= read -r stray; do
-        [ -n "$stray" ] &&
-          log "  unverified candidate report: $stray (ownership and coverage not checked)"
-      done < <(find "$OUT_ROOT" -mindepth 2 -maxdepth 2 -name "$skill.md" -newermt "$started" \
-        ! -path "$AUDIT_REPORT_PATH" 2>/dev/null)
       return 1
     fi
     log "  retry  $lane/$skill (ordinary failure rc=$rc; nothing written)"
@@ -813,20 +820,19 @@ consolidate() {
   mkdir -p "$OUT_ROOT/shared"
   log "consolidating into $target"
 
-  local n; n=$(find "$OUT_ROOT" -mindepth 2 -maxdepth 2 -name '*.md' ! -path "$OUT_ROOT/shared/*" \
-                 ! -path "$LOG_ROOT/*" | wc -l | tr -d ' ')
-  [ "$n" -gt 0 ] || { log "  no reports to consolidate"; return 1; }
-  log "  $n reports"
-
-  local rows inventory="(not written on a dry run)"
+  # A relocated report may still have symlinks at its old paths.
+  local n rows inventory="(not written on a dry run)"
   rows=$(printf 'report\taudit_status\trunner_outcome\n'
-    find "$OUT_ROOT" -mindepth 2 -maxdepth 2 -name '*.md' \
+    find "$OUT_ROOT" -mindepth 2 -maxdepth 2 -type f -name '*.md' \
         ! -path "$OUT_ROOT/shared/*" ! -path "$LOG_ROOT/*" | sort |
       while IFS= read -r source; do
         lane=$(basename "$(dirname "$source")"); skill=$(basename "$source" .md)
         printf '%s\t%s\t%s\n' "$source" "$(run_status "$lane" "$skill")" \
           "$(last_status "$lane" "$skill")"
       done)
+  n=$(printf '%s\n' "$rows" | awk 'END { print NR - 1 }')
+  [ "$n" -gt 0 ] || { log "  no reports to consolidate"; return 1; }
+  log "  $n reports"
   if [ "$DRY_RUN" = 0 ]; then
     inventory=$(mktemp "$LOG_ROOT/consolidation-sources.tsv.XXXXXX") || return 1
     printf '%s\n' "$rows" > "$inventory"
@@ -847,7 +853,8 @@ consolidate() {
   # pick a canonical filename and overwrite a source report it was asked to read.
   local prompt
   prompt=$(cat <<'PROMPT'
-Consolidate every audit report under .local/audits/<model>/*.md into the shared queue.
+Consolidate every report in the source inventory supplied by the runner into the shared queue.
+Count a report once even if an older path links to it.
 Read .claude/docs/audit-rounds.md and follow "Consolidated queue" in
 .claude/docs/audit-output.md for the layout, item fields, IDs, and status meanings.
 

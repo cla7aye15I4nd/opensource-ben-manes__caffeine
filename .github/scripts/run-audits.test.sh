@@ -300,10 +300,53 @@ STUB
   done
   run_claude opus review-change opus max "$D/review" || exit 1
   eq "$(cat "$D/review")" 0 || exit 1
-  run_codex gpt-astra audit-jmm "" ultra "$D/codex" || exit 1
+  AUDIT_REPORT_PATH="$OUT_ROOT/gpt-astra/audit-jmm.md" \
+    run_codex gpt-astra audit-jmm "" ultra "$D/codex" || exit 1
   eq "$(cat "$D/codex")" 0
 )
 check "only Claude discovery overrides the caller's memory setting" memory_scope
+
+printf '%s\n' "-- Codex report assignment --"
+codex_report() (
+  local marker=$1 expected=$2 expected_rc=$3 rc
+  local expected_path="$PWD/$OUT_ROOT/gpt-astra/audit-jmm.md"
+  fresh
+  codex() (
+    # A shell with core inheritance loses the runner's exported variable.
+    local prompt=$2 arg path=""
+    unset AUDIT_REPORT_PATH
+    for arg in "$@"; do
+      case "$arg" in
+        shell_environment_policy.set.AUDIT_REPORT_PATH=*)
+          path=$(jq -er . <<< "${arg#*=}") || return 1 ;;
+      esac
+    done
+    [ "$path" = "$expected_path" ] && [[ $prompt == *"$expected_path"* ]] &&
+      [ "${prompt##*$'\n'}" = "\$audit-jmm" ] || return 1
+    printf 'Audit status: %s\n' "$marker" > "$path"
+    printf '%s\n' '{"type":"turn.completed"}'
+  )
+  run_one gpt-astra codex "" ultra audit-jmm > "$D/run.log" 2>&1; rc=$?
+  eq "$rc/$(last_status gpt-astra audit-jmm)/$(report_status "$expected_path")" \
+    "$expected_rc/$expected/$expected"
+)
+check "Codex receives the lane path with core inheritance" codex_report complete complete 0
+check "a blocked Codex report wins over a completed turn" codex_report blocked blocked 1
+
+misplaced_report() (
+  fresh
+  codex() {
+    mkdir -p "$OUT_ROOT/other"
+    printf 'Audit status: complete\n' > "$OUT_ROOT/other/audit-jmm.md"
+    printf '%s\n' '{"type":"item.completed"}' '{"type":"turn.completed"}'
+  }
+  run_one gpt-astra codex "" ultra audit-jmm > "$D/run.log" 2>&1
+  eq "$(last_status gpt-astra audit-jmm)" incomplete &&
+    grep -Fq "missing report: $OUT_ROOT/gpt-astra/audit-jmm.md" "$D/run.log" &&
+    grep -Fq "unverified candidate report: $OUT_ROOT/other/audit-jmm.md" "$D/run.log" &&
+    eq "$(report_status "$OUT_ROOT/other/audit-jmm.md")" complete
+)
+check "a misplaced report is flagged and never adopted" misplaced_report
 
 printf '%s\n' "-- unattended sessions load no MCP servers --"
 mcp_scope() (
@@ -422,9 +465,10 @@ DRY_RUN=1
 consolidate explicit > "$D/run.log"; rc=$?
 check "a blocked consolidation refuses --consolidate" eq "$rc" 1
 release_runs shared/audit-consolidated > /dev/null
+ln -s ../opus/audit-jmm.md "$OUT_ROOT/gpt-astra/audit-alias.md"
 consolidate explicit > "$D/run.log"; rc=$?
 check "release lifts the consolidation gate" eq "$rc" 0
-check "the dry run stops before launching" grep -q 'would consolidate 1 reports' "$D/run.log"
+check "the dry run counts a report with an alias once" grep -q 'would consolidate 1 reports' "$D/run.log"
 check "a dry run writes no inventory" \
   eq "$(find "$LOG_ROOT" -name 'consolidation-sources.tsv.*' | wc -l | tr -d ' ')" 0
 printf 'Audit status: blocked\n' > "$OUT_ROOT/gpt-astra/audit-jmm.md"
@@ -432,6 +476,10 @@ consolidate > "$D/run.log"
 check "a blocked source holds the automatic pass" \
   grep -q 'automatic consolidation held' "$D/run.log"
 DRY_RUN=0
+consolidate > "$D/run.log"
+check "the held consolidation inventories both reports and skips the alias" \
+  eq "$(cut -f1 "$LOG_ROOT"/consolidation-sources.tsv.*)" \
+    "$(printf 'report\n%s\n%s' "$OUT_ROOT/gpt-astra/audit-jmm.md" "$JMM")"
 
 printf '%s\n' "-- indented metadata --"
 rs "indented completion" $'    Audit: x\n    Audit status: complete\n    Date: y' complete
